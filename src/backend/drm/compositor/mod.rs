@@ -259,6 +259,7 @@ impl<B: Buffer> ScanoutBuffer<B> {
         match storage {
             UnderlyingStorage::Wayland(buffer) => Some(Self::Wayland(buffer.clone())),
             UnderlyingStorage::Memory { .. } => None,
+            UnderlyingStorage::SolidColor(_) => None,
         }
     }
 }
@@ -358,6 +359,7 @@ impl ElementFramebufferCacheBuffer {
         match storage {
             UnderlyingStorage::Wayland(buffer) => Some(Self::Wayland(buffer.downgrade())),
             UnderlyingStorage::Memory { .. } => None,
+            UnderlyingStorage::SolidColor(_) => None,
         }
     }
 }
@@ -951,6 +953,7 @@ impl CursorContentKey {
             })
             .ok()
             .flatten(),
+            UnderlyingStorage::SolidColor(_) => None,
             UnderlyingStorage::Memory(_) => Some(CursorContentKey::Element {
                 id: element.id().downgrade(),
                 commit: element.current_commit(),
@@ -2198,15 +2201,17 @@ where
             // color and remove the element completely. This will make the element directly above
             // this element the last element, enabling direct scan-out on the primary plane for it.
             if element_is_opaque && element_output_geometry.contains_rect(output_geometry) {
-                let element_color = element.underlying_storage(renderer).and_then(|storage| {
-                    if let UnderlyingStorage::Wayland(buffer) = storage {
-                        single_pixel_buffer::get_single_pixel_buffer(buffer)
-                            .ok()
-                            .map(|spb| Color32F::from(spb.rgba32f()))
-                    } else {
-                        None
-                    }
-                });
+                let element_color = element
+                    .underlying_storage(renderer)
+                    .and_then(|storage| match storage {
+                        UnderlyingStorage::Wayland(buffer) => {
+                            single_pixel_buffer::get_single_pixel_buffer(buffer)
+                                .ok()
+                                .map(|spb| Color32F::from(spb.rgba32f()))
+                        }
+                        UnderlyingStorage::SolidColor(color) => Some(color),
+                        _ => None,
+                    });
 
                 if let Some(color) = element_color {
                     clear_color = color;
@@ -2271,7 +2276,7 @@ where
                                 UnderlyingStorage::Wayland(buffer) => {
                                     get_dmabuf(buffer).ok().map(|dmabuf| dmabuf.format().code)
                                 }
-                                UnderlyingStorage::Memory(_) => None,
+                                UnderlyingStorage::Memory(_) | UnderlyingStorage::SolidColor(_) => None,
                             })
                             .is_some_and(|format| {
                                 self.scanout_color_pipeline(bottom.id(), self.surface.plane(), format)
@@ -4281,6 +4286,7 @@ where
                             }
                         }
                     }
+                    UnderlyingStorage::SolidColor(_) => None,
                 }?;
 
                 let ret = cursor_buffer
@@ -5250,6 +5256,7 @@ fn apply_underlying_storage_transform(
             }
         }
         UnderlyingStorage::Memory { .. } => element_transform,
+        UnderlyingStorage::SolidColor(_) => element_transform,
     }
 }
 
@@ -5426,6 +5433,7 @@ where
 
             copy_to_bo(memory, memory.stride() as usize, bpp, size.w, size.h)
         }
+        UnderlyingStorage::SolidColor(_) => false,
     }
 }
 
