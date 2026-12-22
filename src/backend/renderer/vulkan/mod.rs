@@ -137,15 +137,22 @@ impl Device {
                 CleanupItem::Semaphore(semaphore) => self.raw.destroy_semaphore(semaphore, None),
                 CleanupItem::DescriptorSet(pool, set) => {
                     let mut pools = self.descriptor_pools.lock().unwrap();
-                    let _ = self.raw.free_descriptor_sets(pool, &[set]);
-                    if let Some(pos) = pools.iter().position(|entry| entry.pool == pool) {
-                        pools[pos].allocated = pools[pos].allocated.saturating_sub(1);
-                        // Keep one warm pool to avoid create/destroy churn in steady state,
-                        // but destroy excess pools once they drain after a burst.
-                        if pools[pos].allocated == 0 && pools.len() > 1 {
-                            self.raw.destroy_descriptor_pool(pool, None);
-                            pools.swap_remove(pos);
-                        }
+                    let pos = pools
+                        .iter()
+                        .position(|entry| entry.pool == pool)
+                        .expect("unknown descriptor pool");
+                    if let Err(err) = self.raw.free_descriptor_sets(pool, &[set]) {
+                        tracing::error!(?err, "Failed to free Vulkan descriptor set");
+                        return;
+                    }
+                    pools[pos].allocated = pools[pos]
+                        .allocated
+                        .checked_sub(1)
+                        .expect("empty descriptor pool");
+                    // Keep one warm pool between frames.
+                    if pools[pos].allocated == 0 && pools.len() > 1 {
+                        self.raw.destroy_descriptor_pool(pool, None);
+                        pools.swap_remove(pos);
                     }
                 }
                 CleanupItem::ShaderModule(module) => self.raw.destroy_shader_module(module, None),
@@ -186,9 +193,13 @@ impl Device {
                 let allocate_info = vk::DescriptorSetAllocateInfo::default()
                     .descriptor_pool(entry.pool)
                     .set_layouts(&layouts);
-                if let Ok(sets) = unsafe { self.raw.allocate_descriptor_sets(&allocate_info) } {
-                    entry.allocated += 1;
-                    return Ok((entry.pool, sets[0]));
+                match unsafe { self.raw.allocate_descriptor_sets(&allocate_info) } {
+                    Ok(sets) => {
+                        entry.allocated += 1;
+                        return Ok((entry.pool, sets[0]));
+                    }
+                    Err(vk::Result::ERROR_FRAGMENTED_POOL | vk::Result::ERROR_OUT_OF_POOL_MEMORY) => continue,
+                    Err(err) => return Err(err.into()),
                 }
             }
         }
@@ -2894,18 +2905,19 @@ mod tests {
     use crate::backend::renderer::Frame;
     use crate::backend::vulkan::Instance;
 
-    fn create_test_renderer() -> Option<VulkanRenderer> {
-        let instance = Instance::new(Version::VERSION_1_3, None).ok()?;
-        PhysicalDevice::enumerate(&instance)
-            .ok()?
-            .find_map(|phd| VulkanRenderer::new(&phd).ok())
+    fn create_test_renderer() -> VulkanRenderer {
+        let instance = Instance::new(Version::VERSION_1_3, None).expect("Vulkan instance");
+        let device = PhysicalDevice::enumerate(&instance)
+            .expect("enumerate Vulkan devices")
+            .next()
+            .expect("no Vulkan device");
+        eprintln!("Testing on {:?}", device.name());
+        VulkanRenderer::new(&device).expect("Vulkan renderer")
     }
 
     #[test]
     fn descriptor_pools_reused_across_frames() {
-        let Some(mut renderer) = create_test_renderer() else {
-            return;
-        };
+        let mut renderer = create_test_renderer();
 
         let size: Size<i32, BufferCoord> = Size::from((64, 64));
         let output_size: Size<i32, Physical> = Size::from((64, 64));
@@ -2963,9 +2975,7 @@ mod tests {
 
     #[test]
     fn descriptor_pools_reclaim_empty_after_burst() {
-        let Some(renderer) = create_test_renderer() else {
-            return;
-        };
+        let renderer = create_test_renderer();
 
         let count = DESCRIPTOR_POOL_SIZE as usize + 16;
         let allocated: Vec<_> = (0..count)
